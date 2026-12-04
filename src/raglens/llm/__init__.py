@@ -3,6 +3,7 @@
 from raglens.config import Settings
 from raglens.llm.base import REFUSAL_TEXT, BaseLLM, GenerationRequest, LLMError, with_retries
 from raglens.llm.fake import FakeLLM
+from raglens.llm.fallback import FallbackLLM
 from raglens.llm.ollama import OllamaLLM
 from raglens.llm.openai_compat import OpenAICompatLLM
 
@@ -10,10 +11,23 @@ PROVIDERS = ("fake", "ollama", "openai")
 
 
 def create_llm(settings: Settings, provider: str | None = None) -> BaseLLM:
-    """Instantiate the provider named by ``provider`` (or ``settings.llm_provider``)."""
-    name = (provider or settings.llm_provider).lower()
+    """Instantiate ``provider`` (or ``settings.llm_provider``), wrapped in a fallback if set.
+
+    With ``LLM_FALLBACK`` set (e.g. ``fake``), a failing provider is answered by the fallback
+    provider instead of returning an error.
+    """
+    primary = _create_provider(settings, provider or settings.llm_provider)
+    fallback = settings.llm_fallback.lower()
+    if fallback and fallback != primary.name:
+        return FallbackLLM(primary, _create_provider(settings, fallback))
+    return primary
+
+
+def _create_provider(settings: Settings, provider: str) -> BaseLLM:
+    """Instantiate one provider by name."""
+    name = provider.lower()
     if name == "fake":
-        return FakeLLM()
+        return FakeLLM(stream_delay_ms=settings.fake_stream_delay_ms)
     if name == "ollama":
         return OllamaLLM(
             model=settings.ollama_model,
@@ -37,6 +51,7 @@ __all__ = [
     "REFUSAL_TEXT",
     "BaseLLM",
     "FakeLLM",
+    "FallbackLLM",
     "GenerationRequest",
     "LLMError",
     "OllamaLLM",

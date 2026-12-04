@@ -104,3 +104,4 @@ docs/proof/_video_raw/
 
 # graphify knowledge-graph output (local only)
 graphify-out/
+ci-eval/

@@ -1,0 +1,21 @@
+{
+  "tolerance": 0.02,
+  "configs": {
+    "bm25@512": {
+      "retrieval.hit@5": 0.9583,
+      "retrieval.mrr": 0.9444,
+      "retrieval.ndcg@5": 0.943,
+      "answer.citation_precision": 0.9318,
+      "answer.refusal_accuracy": 0.875,
+      "answer.false_refusal_rate": 0.0833
+    },
+    "hybrid@512": {
+      "retrieval.hit@5": 1.0,
+      "retrieval.mrr": 0.8958,
+      "retrieval.ndcg@5": 0.9221,
+      "answer.citation_precision": 0.8864,
+      "answer.refusal_accuracy": 0.875,
+      "answer.false_refusal_rate": 0.0833
+    }
+  }
+}

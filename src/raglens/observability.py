@@ -64,6 +64,22 @@ class AppMetrics:
         self.index_chunks = Gauge(
             "raglens_index_chunks", "Chunks in the active index.", registry=self.registry
         )
+        self.cache_lookups = PromCounter(
+            "raglens_answer_cache_lookups",
+            "Answer cache lookups by result (hit or miss).",
+            ["result"],
+            registry=self.registry,
+        )
+        self.rate_limited = PromCounter(
+            "raglens_rate_limited_requests",
+            "Requests rejected with 429 by the per-client rate limiter.",
+            registry=self.registry,
+        )
+        self.llm_fallbacks = PromCounter(
+            "raglens_llm_fallbacks",
+            "Answers produced by the fallback LLM because the primary provider failed.",
+            registry=self.registry,
+        )
 
     def render(self) -> bytes:
         """Exposition-format payload for ``GET /metrics``."""
@@ -121,6 +137,12 @@ class QueryRecord(BaseModel):
     query_coverage: float = 0.0
     latency_ms: float = 0.0
     timings_ms: dict[str, float] = Field(default_factory=dict)
+    user: str = "anonymous"
+    groups: list[str] = Field(default_factory=list)
+    documents: list[str] = Field(
+        default_factory=list, description="doc_ids of the passages given to the model (audit)"
+    )
+    cached: bool = False
 
 
 _SCHEMA = """
@@ -141,9 +163,17 @@ CREATE TABLE IF NOT EXISTS queries (
 );
 CREATE INDEX IF NOT EXISTS idx_queries_ts ON queries (ts);
 """
+# Audit columns added after the first release; ALTERed into existing databases on open.
+_AUDIT_COLUMNS = {
+    "user": "TEXT NOT NULL DEFAULT 'anonymous'",
+    "groups_json": "TEXT NOT NULL DEFAULT '[]'",
+    "documents_json": "TEXT NOT NULL DEFAULT '[]'",
+    "cached": "INTEGER NOT NULL DEFAULT 0",
+}
 _COLUMNS = (
     "ts, request_id, question, retriever, refused, refusal_reason, top_document, citations, "
-    "citations_supported, query_coverage, latency_ms, timings_json"
+    "citations_supported, query_coverage, latency_ms, timings_json, "
+    "user, groups_json, documents_json, cached"
 )
 
 
@@ -166,6 +196,12 @@ class QueryLog:
         if not self._initialised:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA)
+            existing = {row[1] for row in conn.execute("PRAGMA table_info(queries)")}
+            for name, ddl in _AUDIT_COLUMNS.items():
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE queries ADD COLUMN {name} {ddl}")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_queries_user ON queries (user)")
+            conn.commit()
             self._initialised = True
         return conn
 
@@ -176,7 +212,7 @@ class QueryLog:
         question = redact_pii(record.question) if self.redact else record.question
         with closing(self._connect()) as conn, conn:
             conn.execute(
-                f"INSERT INTO queries ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                f"INSERT INTO queries ({_COLUMNS}) VALUES ({', '.join('?' * 16)})",
                 (
                     record.ts,
                     record.request_id,
@@ -190,6 +226,10 @@ class QueryLog:
                     record.query_coverage,
                     record.latency_ms,
                     json.dumps(record.timings_ms),
+                    record.user,
+                    json.dumps(sorted(record.groups)),
+                    json.dumps(record.documents),
+                    int(record.cached),
                 ),
             )
 
@@ -207,16 +247,35 @@ class QueryLog:
             query_coverage=row[9],
             latency_ms=row[10],
             timings_ms=json.loads(row[11]),
+            user=row[12],
+            groups=json.loads(row[13]),
+            documents=json.loads(row[14]),
+            cached=bool(row[15]),
         )
 
-    def read(self, limit: int | None = None) -> list[QueryRecord]:
-        """Return the most recent ``limit`` records (all when None), oldest first."""
+    def read(
+        self, limit: int | None = None, user: str | None = None, document: str | None = None
+    ) -> list[QueryRecord]:
+        """Return the most recent ``limit`` records (all when None), oldest first.
+
+        ``user`` keeps one user's questions; ``document`` keeps questions whose passages came
+        from that doc_id (who saw what, for audits).
+        """
         if not self.path.exists():
             return []
+        where: list[str] = []
+        params: list[Any] = []
+        if user is not None:
+            where.append("user = ?")
+            params.append(user)
+        if document is not None:
+            where.append("EXISTS (SELECT 1 FROM json_each(documents_json) WHERE value = ?)")
+            params.append(document)
+        clause = f"WHERE {' AND '.join(where)} " if where else ""
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                f"SELECT {_COLUMNS} FROM queries ORDER BY id DESC LIMIT ?",
-                (limit if limit else -1,),
+                f"SELECT {_COLUMNS} FROM queries {clause}ORDER BY id DESC LIMIT ?",
+                (*params, limit if limit else -1),
             ).fetchall()
         return [self._row_to_record(r) for r in reversed(rows)]
 

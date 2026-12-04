@@ -1,4 +1,4 @@
-"""Typer command-line interface: ``raglens ingest | ask | eval | synth | serve``."""
+"""Typer command-line interface: ``raglens ingest | ask | eval | synth | token | serve``."""
 
 import json
 import logging
@@ -6,6 +6,7 @@ from pathlib import Path
 
 import typer
 
+from raglens.access import AuthError, issue_token
 from raglens.config import Settings
 from raglens.engine import RETRIEVERS, RAGEngine
 from raglens.eval.benchmark import main as benchmark_main
@@ -139,6 +140,22 @@ def synth(
     examples = generate_synthetic_qa(engine.chunks, num_questions=num, seed=seed)
     save_dataset(examples, out)
     typer.echo(f"Wrote {len(examples)} synthetic questions to {out}")
+
+
+@app.command()
+def token(
+    user: str = typer.Option(..., help="User name (the token's subject)"),
+    groups: str = typer.Option("", help="Comma-separated groups, e.g. fincrime,credit-risk"),
+    ttl: int = typer.Option(None, help="Lifetime in seconds (default: TOKEN_TTL_S)"),
+) -> None:
+    """Issue a bearer token signed with AUTH_SECRET, for ``Authorization: Bearer <token>``."""
+    settings = Settings()
+    group_list = [g.strip() for g in groups.split(",") if g.strip()]
+    try:
+        typer.echo(issue_token(user, group_list, settings.auth_secret, ttl or settings.token_ttl_s))
+    except AuthError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
 
 
 @app.command()

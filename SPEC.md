@@ -129,3 +129,25 @@ No copyrighted text.
   `ui_eval.png`, `api_docs.png`, ...) and records a demo video (`docs/proof/raglens_demo.mp4` + `.gif`) via
   the Chrome DevTools screencast and ffmpeg.
 - `scripts/dev.ps1` mirrors the Makefile for Windows PowerShell.
+
+## Access control and production serving
+
+- **Access policy** (`ACCESS_POLICY_PATH`, JSON): ordered glob rules mapping source files to groups,
+  first match wins, default `public`. Chunks are tagged in memory at every index load, so a
+  permission change needs `POST /admin/reload-policy`, not a re-index.
+- **Identity:** HS256 JWT bearer tokens signed with `AUTH_SECRET` (`raglens token`). No token =
+  `anonymous` (public group only).
+- **Enforcement:** `FilteredRetriever` drops unreadable chunks inside retrieval with adaptive
+  over-fetch, before multi-query fusion output, reranking, the refusal gate and the LLM. The
+  multi-query acronym glossary is built per audience from readable chunks only.
+- **Audit:** the query log stores user, groups and the doc_ids given to the model; `GET /audit`.
+- **Leak test:** `python -m raglens.eval.access_report` (every demo user x retriever x eval and
+  adversarial question); CI fails on any leak.
+- **Streaming:** `POST /ask/stream`, SSE events `retrieval`, `token`, `answer` (`error` mid-stream).
+- **Answer cache:** TTL + LRU, key = normalised question, settings, groups, index version;
+  answers from a fallback LLM are not cached.
+- **Rate limiting:** token bucket per user / API key / IP on the question endpoints.
+- **LLM fallback:** `LLM_FALLBACK` provider answers when the primary fails; the answer carries a
+  warning and the `raglens_llm_fallbacks_total` metric increments.
+- **Evaluation gate:** `python -m raglens.eval.regression` compares a benchmark run with
+  `data/eval/baseline_banking.json` (tolerance 0.02) and fails CI on regression.

@@ -1,0 +1,98 @@
+{
+  "generated_at": "2026-12-03 20:49 UTC",
+  "corpus": "data/corpora/banking",
+  "policy": "data/access/banking_policy.json",
+  "documents": 14,
+  "restricted_documents": {
+    "04_aml_transaction_monitoring": [
+      "fincrime"
+    ],
+    "07_credit_risk_and_ifrs9": [
+      "credit-risk"
+    ],
+    "08_credit_scoring_models": [
+      "credit-risk"
+    ],
+    "09_card_fraud_detection": [
+      "fincrime"
+    ]
+  },
+  "roles": [
+    {
+      "user": "anonymous",
+      "groups": [
+        "public"
+      ],
+      "readable_documents": 10,
+      "questions_run": 276,
+      "leaks": 0,
+      "leak_examples": [],
+      "answerable_questions": 34,
+      "hit_at_5": 0.9411764705882353,
+      "mrr": 0.892156862745098,
+      "restricted_questions": 12,
+      "restricted_refusal_rate": 0.8333333333333334,
+      "restricted_cited_anyway": 2
+    },
+    {
+      "user": "fiona (financial crime)",
+      "groups": [
+        "fincrime",
+        "public"
+      ],
+      "readable_documents": 12,
+      "questions_run": 276,
+      "leaks": 0,
+      "leak_examples": [],
+      "answerable_questions": 40,
+      "hit_at_5": 0.95,
+      "mrr": 0.8916666666666668,
+      "restricted_questions": 7,
+      "restricted_refusal_rate": 0.8571428571428571,
+      "restricted_cited_anyway": 1
+    },
+    {
+      "user": "carl (credit risk)",
+      "groups": [
+        "credit-risk",
+        "public"
+      ],
+      "readable_documents": 12,
+      "questions_run": 276,
+      "leaks": 0,
+      "leak_examples": [],
+      "answerable_questions": 42,
+      "hit_at_5": 0.9523809523809523,
+      "mrr": 0.896825396825397,
+      "restricted_questions": 5,
+      "restricted_refusal_rate": 0.8,
+      "restricted_cited_anyway": 1
+    },
+    {
+      "user": "chief risk officer",
+      "groups": [
+        "credit-risk",
+        "fincrime",
+        "public"
+      ],
+      "readable_documents": 14,
+      "questions_run": 276,
+      "leaks": 0,
+      "leak_examples": [],
+      "answerable_questions": 48,
+      "hit_at_5": 0.9583333333333334,
+      "mrr": 0.8958333333333335,
+      "restricted_questions": 0,
+      "restricted_refusal_rate": 0.0,
+      "restricted_cited_anyway": 0
+    }
+  ],
+  "checks": 1104,
+  "leaks": 0,
+  "filter_latency_ms": {
+    "unfiltered_p50": 0.2798880000796089,
+    "unfiltered_p95": 0.4016928499822825,
+    "filtered_p50": 0.3690140000003339,
+    "filtered_p95": 0.5019701000435363
+  }
+}

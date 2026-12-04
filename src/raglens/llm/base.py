@@ -1,9 +1,10 @@
 """LLM provider interface, request model, errors and retry helper."""
 
 import logging
+import re
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import TypeVar
 
 import httpx
@@ -39,6 +40,23 @@ class BaseLLM(ABC):
     @abstractmethod
     def generate(self, request: GenerationRequest) -> str:
         """Return the model's answer text for ``request``."""
+
+    def stream(self, request: GenerationRequest) -> Iterator[str]:
+        """Yield the answer in pieces as it is produced.
+
+        Providers with a native streaming API override this. The default generates the whole
+        answer and yields it word by word, so every provider can back a streaming endpoint.
+        """
+        yield from split_for_streaming(self.generate(request))
+
+
+_PIECE_RE = re.compile(r"\S+\s*|\s+")
+
+
+def split_for_streaming(text: str) -> Iterator[str]:
+    """Split ``text`` into word-plus-trailing-space pieces that join back to ``text``."""
+    for match in _PIECE_RE.finditer(text):
+        yield match.group(0)
 
 
 def _is_retryable(exc: Exception) -> bool:

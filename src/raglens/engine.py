@@ -1,12 +1,16 @@
 """Application engine: owns the index, retrievers, reranker and LLM used by CLI, API and UI."""
 
 import logging
+import re
 import threading
 from collections import Counter
+from collections.abc import Hashable, Iterator
 from pathlib import Path
 
 from pydantic import BaseModel
 
+from raglens.access import ANONYMOUS, AccessPolicy, FilteredRetriever, Principal, can_read
+from raglens.cache import TTLCache
 from raglens.chunking.splitter import RecursiveCharacterChunker
 from raglens.config import Settings
 from raglens.embed.base import BaseEmbedder
@@ -16,7 +20,7 @@ from raglens.ingest.models import Chunk
 from raglens.ingest.parser import SUPPORTED_EXTENSIONS, ingest_directory, ingest_file
 from raglens.llm import BaseLLM, create_llm
 from raglens.pipeline.gate import LearnedGate, RefusalGate, RuleGate
-from raglens.pipeline.rag import RAGAnswer, RAGPipeline
+from raglens.pipeline.rag import RAGAnswer, RAGPipeline, StreamEvent, retrieval_summary
 from raglens.rerank.cross_encoder import CrossEncoderReranker
 from raglens.retrieve.base import BaseRetriever
 from raglens.retrieve.hybrid import HybridRetriever
@@ -86,8 +90,21 @@ def create_embedder(settings: Settings) -> BaseEmbedder:
     )
 
 
+def load_policy(settings: Settings) -> AccessPolicy:
+    """The access policy at ``ACCESS_POLICY_PATH``, or an all-public policy when unset."""
+    if not settings.access_policy_path:
+        return AccessPolicy()
+    return AccessPolicy.load(settings.access_policy_path)
+
+
 class RAGEngine:
-    """Thread-safe facade over indexing and question answering."""
+    """Thread-safe facade over indexing and question answering.
+
+    Every question runs as a :class:`~raglens.access.Principal` (anonymous by default). When an
+    access policy is configured, retrieval is wrapped in a
+    :class:`~raglens.access.FilteredRetriever`, so passages the caller may not read never reach
+    the reranker, the refusal gate, the LLM or the answer cache of another audience.
+    """
 
     def __init__(
         self,
@@ -99,10 +116,14 @@ class RAGEngine:
         self.embedder = embedder or create_embedder(settings)
         self._llm = llm
         self._reranker: CrossEncoderReranker | None = None
-        self._rewriter: QueryRewriter | None = None
+        self._rewriters: dict[str, QueryRewriter] = {}
         self._gate: RefusalGate | None = None
-        self._rewriter_chunks = -1
         self._lock = threading.RLock()
+        self.policy = load_policy(settings)
+        self.index_version = 0
+        self.answer_cache: TTLCache[RAGAnswer] = TTLCache(
+            settings.answer_cache_size, settings.answer_cache_ttl_s
+        )
         self.chunker = RecursiveCharacterChunker(
             chunk_size=settings.chunk_size, chunk_overlap=settings.chunk_overlap
         )
@@ -125,6 +146,7 @@ class RAGEngine:
         with self._lock:
             if IndexStore.exists(index_dir):
                 self.hybrid = IndexStore.load(index_dir, embedder=self.embedder)
+                self._index_changed()
                 logger.info("Loaded index with %d chunks from %s", len(self.chunks), index_dir)
                 return
             corpus = Path(self.settings.corpus_dir)
@@ -155,8 +177,10 @@ class RAGEngine:
             new_chunks = self.chunker.chunk_documents(new_docs)
             all_chunks = existing + new_chunks
             if new_chunks or rebuild:
+                self.policy.tag(all_chunks)
                 self.hybrid.index_chunks(all_chunks)
                 IndexStore.save(self.hybrid, self.settings.index_dir)
+                self._index_changed()
             return IngestReport(
                 documents_added=len(new_docs),
                 documents_skipped=len(documents) - len(new_docs),
@@ -165,11 +189,32 @@ class RAGEngine:
                 total_chunks=len(all_chunks),
             )
 
-    def documents(self) -> list[DocumentInfo]:
-        """List indexed documents with their chunk counts, sorted by source path."""
-        counts = Counter(c.doc_id for c in self.chunks)
+    def _index_changed(self) -> None:
+        """Re-apply the access policy and invalidate everything derived from the old index."""
+        self.policy.tag(self.chunks)
+        self.index_version += 1
+        self._rewriters.clear()
+        self.answer_cache.clear()
+
+    def reload_policy(self) -> AccessPolicy:
+        """Re-read ``ACCESS_POLICY_PATH`` and re-tag chunks; no re-embedding is needed."""
+        with self._lock:
+            self.policy = load_policy(self.settings)
+            self._index_changed()
+            return self.policy
+
+    def readable_chunks(self, principal: Principal = ANONYMOUS) -> list[Chunk]:
+        """Chunks ``principal`` may read (all of them when no policy is configured)."""
+        if not self.policy.enabled:
+            return self.chunks
+        return [c for c in self.chunks if can_read(c, principal)]
+
+    def documents(self, principal: Principal = ANONYMOUS) -> list[DocumentInfo]:
+        """List documents ``principal`` may read, with chunk counts, sorted by source path."""
+        visible = self.readable_chunks(principal)
+        counts = Counter(c.doc_id for c in visible)
         first: dict[str, Chunk] = {}
-        for chunk in self.chunks:
+        for chunk in visible:
             first.setdefault(chunk.doc_id, chunk)
         infos = [
             DocumentInfo(
@@ -194,13 +239,17 @@ class RAGEngine:
             raise ValueError(f"Unknown retriever {name!r}; expected one of {RETRIEVERS}")
         return mapping[name]
 
-    @property
-    def rewriter(self) -> QueryRewriter:
-        """Query rewriter whose acronym glossary is mined from the current index."""
-        if self._rewriter is None or self._rewriter_chunks != len(self.chunks):
-            self._rewriter = QueryRewriter.from_chunks(self.chunks)
-            self._rewriter_chunks = len(self.chunks)
-        return self._rewriter
+    def rewriter(self, principal: Principal = ANONYMOUS) -> QueryRewriter:
+        """Query rewriter whose acronym glossary is mined only from chunks ``principal`` can read.
+
+        Query variants are shown to the user, so a glossary built from restricted documents
+        could reveal their wording.
+        """
+        key = principal.cache_key if self.policy.enabled else "*"
+        with self._lock:
+            if key not in self._rewriters:
+                self._rewriters[key] = QueryRewriter.from_chunks(self.readable_chunks(principal))
+            return self._rewriters[key]
 
     @property
     def gate(self) -> RefusalGate:
@@ -231,12 +280,15 @@ class RAGEngine:
         top_k: int | None = None,
         llm_provider: str | None = None,
         multi_query: bool = False,
+        principal: Principal = ANONYMOUS,
     ) -> RAGPipeline:
-        """Assemble a pipeline for the requested configuration."""
+        """Assemble a pipeline for the requested configuration and caller."""
         use_rerank = self.settings.enable_reranker if rerank is None else rerank
         base = self.retriever(retriever)
+        if self.policy.enabled:
+            base = FilteredRetriever(base, principal, corpus_size=len(self.chunks))
         if multi_query:
-            base = MultiQueryRetriever(base, self.rewriter, rrf_k=self.settings.rrf_k)
+            base = MultiQueryRetriever(base, self.rewriter(principal), rrf_k=self.settings.rrf_k)
         name = retriever + ("+mq" if multi_query else "") + ("+rerank" if use_rerank else "")
         return RAGPipeline(
             retriever=base,
@@ -251,6 +303,34 @@ class RAGEngine:
             embedder=self.embedder,
         )
 
+    def _cache_key(
+        self,
+        question: str,
+        retriever: str,
+        rerank: bool | None,
+        top_k: int | None,
+        llm_provider: str | None,
+        multi_query: bool,
+        principal: Principal,
+    ) -> Hashable:
+        """Everything that can change an answer: config, audience and index version."""
+        normalized = re.sub(r"\s+", " ", question.strip().lower())
+        return (
+            normalized,
+            retriever,
+            self.settings.enable_reranker if rerank is None else rerank,
+            top_k or self.settings.default_top_k,
+            llm_provider or self.settings.llm_provider,
+            multi_query,
+            principal.cache_key if self.policy.enabled else "*",
+            self.index_version,
+        )
+
+    def _remember(self, key: Hashable, answer: RAGAnswer) -> None:
+        """Cache answers that came from a healthy primary LLM (degraded answers are not kept)."""
+        if not any(w.startswith("primary LLM unavailable") for w in answer.warnings):
+            self.answer_cache.put(key, answer)
+
     def ask(
         self,
         question: str,
@@ -259,8 +339,50 @@ class RAGEngine:
         top_k: int | None = None,
         llm_provider: str | None = None,
         multi_query: bool = False,
+        principal: Principal = ANONYMOUS,
     ) -> RAGAnswer:
-        """Answer a question with the requested configuration."""
+        """Answer a question for ``principal`` with the requested configuration."""
         with self._lock:
-            pipe = self.pipeline(retriever, rerank, top_k, llm_provider, multi_query)
-            return pipe.ask(question)
+            key = self._cache_key(
+                question, retriever, rerank, top_k, llm_provider, multi_query, principal
+            )
+            hit = self.answer_cache.get(key)
+            if hit is not None:
+                return hit.model_copy(update={"cached": True})
+            pipe = self.pipeline(retriever, rerank, top_k, llm_provider, multi_query, principal)
+            answer = pipe.ask(question)
+            self._remember(key, answer)
+            return answer
+
+    def ask_stream(
+        self,
+        question: str,
+        retriever: str = "hybrid",
+        rerank: bool | None = None,
+        top_k: int | None = None,
+        llm_provider: str | None = None,
+        multi_query: bool = False,
+        principal: Principal = ANONYMOUS,
+    ) -> Iterator[StreamEvent]:
+        """Stream an answer: retrieval runs under the index lock, generation outside it.
+
+        A cached answer is replayed as the same event sequence, so clients need one code path.
+        """
+        with self._lock:
+            key = self._cache_key(
+                question, retriever, rerank, top_k, llm_provider, multi_query, principal
+            )
+            hit = self.answer_cache.get(key)
+            pipe = self.pipeline(retriever, rerank, top_k, llm_provider, multi_query, principal)
+            prepared = None if hit is not None else pipe.prepare(question)
+        if hit is not None:
+            cached = hit.model_copy(update={"cached": True})
+            yield StreamEvent(event="retrieval", data=retrieval_summary(cached.contexts))
+            yield StreamEvent(event="token", data=cached.answer)
+            yield StreamEvent(event="answer", data=cached)
+            return
+        assert prepared is not None
+        for event in pipe.stream_prepared(prepared):
+            if event.event == "answer":
+                self._remember(key, event.data)
+            yield event

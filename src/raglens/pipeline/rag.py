@@ -2,7 +2,9 @@
 
 import re
 import time
-from typing import Any
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -85,6 +87,29 @@ class RAGAnswer(BaseModel):
     )
     timings_ms: dict[str, float] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list, description="Quality warnings for the answer")
+    cached: bool = Field(False, description="True when served from the answer cache")
+
+
+@dataclass
+class PreparedQuestion:
+    """Retrieval and gating done; either a final refusal or a generation request is set."""
+
+    base: dict[str, Any]
+    timings: dict[str, float]
+    refusal: "RAGAnswer | None" = None
+    request: GenerationRequest | None = None
+    contexts: list[SearchResult] = field(default_factory=list)
+
+
+class StreamEvent(BaseModel):
+    """One server-sent event of a streamed answer.
+
+    ``retrieval`` comes first (the passages that will be used), then zero or more ``token``
+    pieces, then exactly one ``answer`` carrying the full :class:`RAGAnswer`.
+    """
+
+    event: Literal["retrieval", "token", "answer"]
+    data: Any
 
 
 def build_prompt(question: str, contexts: list[SearchResult]) -> str:
@@ -257,8 +282,8 @@ class RAGPipeline:
             timings["rerank"] = (time.perf_counter() - t0) * 1000.0
         return pool[:k], timings
 
-    def ask(self, question: str, top_k: int | None = None) -> RAGAnswer:
-        """Answer ``question`` with citations, or refuse when evidence is insufficient."""
+    def prepare(self, question: str, top_k: int | None = None) -> PreparedQuestion:
+        """Retrieve and gate ``question``: returns a refusal or a ready generation request."""
         question = question.strip()
         if not question:
             raise ValueError("question must not be empty")
@@ -294,9 +319,10 @@ class RAGPipeline:
                 reason = decision.reason
         if reason:
             timings["generate"] = 0.0
-            return RAGAnswer(
+            refusal = RAGAnswer(
                 answer=REFUSAL_TEXT, refused=True, refusal_reason=reason, timings_ms=timings, **base
             )
+            return PreparedQuestion(base=base, timings=timings, refusal=refusal)
 
         request = GenerationRequest(
             system=SYSTEM_PROMPT,
@@ -304,13 +330,23 @@ class RAGPipeline:
             question=question,
             contexts=[r.chunk.text for r in contexts],
         )
-        t0 = time.perf_counter()
-        answer = normalize_citations(self.llm.generate(request))
-        timings["generate"] = (time.perf_counter() - t0) * 1000.0
+        return PreparedQuestion(base=base, timings=timings, request=request, contexts=contexts)
 
+    def finish(self, prepared: PreparedQuestion, raw_answer: str, elapsed_ms: float) -> RAGAnswer:
+        """Turn the model's raw text into a :class:`RAGAnswer` with citations and warnings."""
+        if prepared.refusal is not None:
+            return prepared.refusal
+        timings = dict(prepared.timings)
+        timings["generate"] = elapsed_ms
+        answer = normalize_citations(raw_answer)
         refused = is_refusal(answer)
-        citations = [] if refused else extract_citations(answer, contexts)
+        citations = [] if refused else extract_citations(answer, prepared.contexts)
         warnings: list[str] = []
+        degraded = str(getattr(self.llm, "degraded_reason", ""))
+        base = dict(prepared.base)
+        if degraded:
+            warnings.append(f"primary LLM unavailable: {degraded}")
+            base["llm"] = getattr(getattr(self.llm, "fallback", None), "name", base["llm"])
         if not refused and not citations:
             warnings.append("answer has no valid citations")
         elif any(not c.supported for c in citations):
@@ -324,3 +360,47 @@ class RAGPipeline:
             timings_ms=timings,
             **base,
         )
+
+    def answer_prepared(self, prepared: PreparedQuestion) -> RAGAnswer:
+        """Generate the full answer for a prepared question (blocking)."""
+        if prepared.request is None:
+            return self.finish(prepared, "", 0.0)
+        t0 = time.perf_counter()
+        raw = self.llm.generate(prepared.request)
+        return self.finish(prepared, raw, (time.perf_counter() - t0) * 1000.0)
+
+    def stream_prepared(self, prepared: PreparedQuestion) -> Iterator[StreamEvent]:
+        """Yield ``retrieval``, then ``token`` pieces as the LLM writes, then ``answer``."""
+        yield StreamEvent(event="retrieval", data=retrieval_summary(prepared.base["contexts"]))
+        if prepared.request is None:
+            yield StreamEvent(event="answer", data=self.finish(prepared, "", 0.0))
+            return
+        t0 = time.perf_counter()
+        pieces: list[str] = []
+        for piece in self.llm.stream(prepared.request):
+            pieces.append(piece)
+            yield StreamEvent(event="token", data=piece)
+        answer = self.finish(prepared, "".join(pieces), (time.perf_counter() - t0) * 1000.0)
+        yield StreamEvent(event="answer", data=answer)
+
+    def ask(self, question: str, top_k: int | None = None) -> RAGAnswer:
+        """Answer ``question`` with citations, or refuse when evidence is insufficient."""
+        return self.answer_prepared(self.prepare(question, top_k))
+
+    def ask_stream(self, question: str, top_k: int | None = None) -> Iterator[StreamEvent]:
+        """Streaming version of :meth:`ask`."""
+        yield from self.stream_prepared(self.prepare(question, top_k))
+
+
+def retrieval_summary(contexts: list[SearchResult]) -> list[dict[str, Any]]:
+    """Compact description of the passages used, sent before any answer text."""
+    return [
+        {
+            "rank": r.rank,
+            "doc_id": r.chunk.doc_id,
+            "chunk_id": r.chunk.chunk_id,
+            "title": str(r.chunk.metadata.get("title", r.chunk.doc_id)),
+            "score": r.score,
+        }
+        for r in contexts
+    ]
