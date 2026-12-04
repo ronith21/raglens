@@ -10,7 +10,7 @@
 param(
     [Parameter(Position = 0)]
     [ValidateSet("install", "install-models", "lint", "test", "check", "eval", "eval-banking",
-                 "gate", "eval-real", "ingest", "serve", "ui", "demo", "screenshots", "help")]
+                 "gate", "eval-real", "access", "eval-gate", "ingest", "serve", "ui", "demo", "screenshots", "help")]
     [string]$Task = "help"
 )
 
@@ -37,6 +37,14 @@ switch ($Task) {
         & $PSCommandPath test
     }
     "eval"  { Invoke-Step "python -m raglens.eval.benchmark" }
+    "access" { Invoke-Step "python -m raglens.eval.access_report --out docs/proof/access" }
+    "eval-gate" {
+        $env:USE_HASH_EMBEDDER = "true"
+        Invoke-Step ("python -m raglens.eval.benchmark --corpus data/corpora/banking " +
+            "--dataset data/eval/banking_test.jsonl --out ci-eval/banking --chunk-sizes 512 " +
+            "--configs bm25,hybrid")
+        Invoke-Step "python -m raglens.eval.regression --results ci-eval/banking/eval_results.json"
+    }
     "eval-banking" {
         Invoke-Step ("python -m raglens.eval.benchmark --corpus data/corpora/banking " +
                      "--dataset data/eval/banking_test.jsonl --out docs/proof/banking")

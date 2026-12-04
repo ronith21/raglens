@@ -99,10 +99,10 @@ def test_multi_query_pipeline_and_rewriter_refresh(engine: RAGEngine, tmp_path: 
     """multi_query wraps the retriever; the acronym glossary is rebuilt after ingest."""
     answer = engine.ask("What is RRF?", multi_query=True)
     assert answer.retriever == "hybrid+mq"
-    assert engine.rewriter.acronyms["rrf"] == "reciprocal rank fusion"
-    assert engine.rewriter is engine.rewriter  # cached while the index is unchanged
+    assert engine.rewriter().acronyms["rrf"] == "reciprocal rank fusion"
+    assert engine.rewriter() is engine.rewriter()  # cached while the index is unchanged
 
     note = tmp_path / "zz.md"
     note.write_text("# Zz\n\nQuantum Widget Engine (QWE) powers zebracorns.", encoding="utf-8")
     engine.ingest_paths([note])
-    assert engine.rewriter.acronyms["qwe"] == "quantum widget engine"
+    assert engine.rewriter().acronyms["qwe"] == "quantum widget engine"

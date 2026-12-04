@@ -3,39 +3,45 @@ _______________ coverage: platform linux, python 3.11.18-final-0 _______________
 Name                                        Stmts   Miss  Cover   Missing
 -------------------------------------------------------------------------
 src/raglens/__init__.py                         1      0   100%
+src/raglens/access.py                         109      3    97%   153-154, 191
 src/raglens/api/__init__.py                     0      0   100%
-src/raglens/api/main.py                       191      8    96%   130-132, 237, 253-254, 319-320
+src/raglens/api/main.py                       266     10    96%   171, 188-190, 316, 332-333, 416, 457-458
+src/raglens/cache.py                           53      0   100%
 src/raglens/chunking/__init__.py                2      0   100%
 src/raglens/chunking/splitter.py              126      4    97%   13, 17, 152, 181
 src/raglens/cli/__init__.py                     0      0   100%
-src/raglens/cli/main.py                        79      7    91%   51, 88, 113-114, 151-154
-src/raglens/config.py                          42      0   100%
+src/raglens/cli/main.py                        89      7    92%   52, 89, 114-115, 168-171
+src/raglens/config.py                          51      0   100%
 src/raglens/embed/__init__.py                   4      0   100%
 src/raglens/embed/base.py                      15      1    93%   20
 src/raglens/embed/hash.py                      45      1    98%   70
 src/raglens/embed/sentence_transformer.py      51      0   100%
-src/raglens/engine.py                         146      0   100%
+src/raglens/engine.py                         205      0   100%
 src/raglens/eval/__init__.py                    4      0   100%
-src/raglens/eval/benchmark.py                 147      3    98%   125-126, 362
+src/raglens/eval/access_report.py             143      1    99%   81
+src/raglens/eval/benchmark.py                 147      2    99%   125-126
 src/raglens/eval/charts.py                     69      0   100%
 src/raglens/eval/dataset.py                    35      0   100%
 src/raglens/eval/metrics.py                    61      0   100%
+src/raglens/eval/regression.py                 81      0   100%
 src/raglens/eval/runner.py                     95      0   100%
 src/raglens/eval/synthetic.py                  38      1    97%   64
 src/raglens/eval/train_gate.py                112      1    99%   237
 src/raglens/ingest/__init__.py                  3      0   100%
 src/raglens/ingest/models.py                   22      0   100%
 src/raglens/ingest/parser.py                   55      0   100%
-src/raglens/llm/__init__.py                    16      0   100%
-src/raglens/llm/base.py                        42      0   100%
-src/raglens/llm/fake.py                        34      0   100%
-src/raglens/llm/ollama.py                      24      1    96%   47
-src/raglens/llm/openai_compat.py               23      1    96%   53
-src/raglens/observability.py                  127      2    98%   90, 237
+src/raglens/llm/__init__.py                    23      0   100%
+src/raglens/llm/base.py                        49      0   100%
+src/raglens/llm/fake.py                        44      0   100%
+src/raglens/llm/fallback.py                    38      0   100%
+src/raglens/llm/ollama.py                      45      2    96%   55, 78
+src/raglens/llm/openai_compat.py               42      1    98%   84
+src/raglens/observability.py                  150      2    99%   106, 296
 src/raglens/pipeline/__init__.py                2      0   100%
 src/raglens/pipeline/gate.py                   97      0   100%
-src/raglens/pipeline/rag.py                   165      0   100%
+src/raglens/pipeline/rag.py                   212      1    99%   392
 src/raglens/privacy.py                         29      0   100%
+src/raglens/ratelimit.py                       33      0   100%
 src/raglens/rerank/__init__.py                  2      0   100%
 src/raglens/rerank/cross_encoder.py            48      0   100%
 src/raglens/retrieve/__init__.py                6      0   100%
@@ -47,6 +53,6 @@ src/raglens/retrieve/multi_query.py            88      1    99%   59
 src/raglens/retrieve/store.py                  46      2    96%   77-78
 src/raglens/textutil.py                        76      1    99%   130
 -------------------------------------------------------------------------
-TOTAL                                        2309     35    98%
-Required test coverage of 85.0% reached. Total coverage: 98.48%
-============================= 188 passed in 15.91s =============================
+TOTAL                                        3053     42    99%
+Required test coverage of 85.0% reached. Total coverage: 98.62%
+============================= 234 passed in 21.88s =============================

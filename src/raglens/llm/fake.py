@@ -1,6 +1,9 @@
 """Deterministic, extractive FakeLLM used in tests, offline demos and the eval harness."""
 
-from raglens.llm.base import REFUSAL_TEXT, BaseLLM, GenerationRequest
+import time
+from collections.abc import Iterator
+
+from raglens.llm.base import REFUSAL_TEXT, BaseLLM, GenerationRequest, split_for_streaming
 from raglens.textutil import content_stems, split_sentences, strip_markdown
 
 
@@ -19,11 +22,23 @@ class FakeLLM(BaseLLM):
 
     name = "fake"
 
-    def __init__(self, max_sentences: int = 2, max_contexts: int = 3) -> None:
+    def __init__(
+        self, max_sentences: int = 2, max_contexts: int = 3, stream_delay_ms: float = 0.0
+    ) -> None:
         if max_sentences <= 0 or max_contexts <= 0:
             raise ValueError("max_sentences and max_contexts must be positive")
+        if stream_delay_ms < 0:
+            raise ValueError("stream_delay_ms must be >= 0")
         self.max_sentences = max_sentences
         self.max_contexts = max_contexts
+        self.stream_delay_ms = stream_delay_ms
+
+    def stream(self, request: GenerationRequest) -> Iterator[str]:
+        """Yield the extractive answer word by word, optionally paced like a real model."""
+        for piece in split_for_streaming(self.generate(request)):
+            if self.stream_delay_ms:
+                time.sleep(self.stream_delay_ms / 1000.0)
+            yield piece
 
     def generate(self, request: GenerationRequest) -> str:
         """Return an extractive answer with inline citations."""

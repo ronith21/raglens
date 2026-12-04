@@ -4,7 +4,9 @@ The UI is a thin client: every action goes through the FastAPI service at ``API_
 """
 
 import html
+import json
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -84,14 +86,57 @@ def _embedded_client() -> Any:
     return client
 
 
+def request_headers() -> dict[str, str]:
+    """API key plus the bearer token of the demo user picked in the sidebar (if any)."""
+    token = st.session_state.get("auth_token")
+    return HEADERS | ({"Authorization": f"Bearer {token}"} if token else {})
+
+
 def api_request(method: str, path: str, timeout: float = 10.0, **kwargs: Any) -> httpx.Response:
     """Send a request to the API over HTTP, or in-process in embedded mode."""
     if EMBEDDED:
         response: httpx.Response = _embedded_client().request(
-            method, path, headers=HEADERS, **kwargs
+            method, path, headers=request_headers(), **kwargs
         )
         return response
-    return httpx.request(method, f"{API_URL}{path}", timeout=timeout, headers=HEADERS, **kwargs)
+    return httpx.request(
+        method, f"{API_URL}{path}", timeout=timeout, headers=request_headers(), **kwargs
+    )
+
+
+def stream_events(payload: dict[str, Any]) -> Iterator[tuple[str, Any]]:
+    """POST /ask/stream and yield ``(event, data)`` pairs as they arrive."""
+    if EMBEDDED:
+        ctx = _embedded_client().stream(
+            "POST", "/ask/stream", json=payload, headers=request_headers()
+        )
+    else:
+        ctx = httpx.stream(
+            "POST", f"{API_URL}/ask/stream", json=payload, headers=request_headers(), timeout=120
+        )
+    with ctx as response:
+        if response.status_code >= 400:
+            response.read()
+            yield "error", {"detail": f"API error {response.status_code}: {response.text}"}
+            return
+        event = ""
+        for line in response.iter_lines():
+            if line.startswith("event: "):
+                event = line[len("event: ") :]
+            elif line.startswith("data: "):
+                yield event, json.loads(line[len("data: ") :])
+
+
+def demo_users() -> dict[str, list[str]]:
+    """Demo identities from the access policy, when one is configured."""
+    if not SETTINGS.access_policy_path:
+        return {}
+    try:
+        from raglens.access import AccessPolicy
+
+        return AccessPolicy.load(SETTINGS.access_policy_path).demo_users
+    except (OSError, ValueError):
+        return {}
 
 
 def api_get(path: str) -> Any:
@@ -167,6 +212,31 @@ def sidebar() -> dict[str, Any]:
         st.sidebar.markdown('<span class="pill down">API offline</span>', unsafe_allow_html=True)
         st.sidebar.caption(f"Start it with `make serve` (expected at {API_URL}).")
 
+    users = demo_users()
+    if health and health.get("access_control") and users and SETTINGS.auth_secret:
+        from raglens.access import issue_token
+
+        st.sidebar.divider()
+        st.sidebar.subheader("Signed in as")
+        user = st.sidebar.selectbox(
+            "Demo user",
+            list(users),
+            label_visibility="collapsed",
+            help="Demo sign-in: the UI signs a token for this user. Retrieval only returns "
+            "documents their groups may read.",
+        )
+        groups = users[user]
+        st.session_state.auth_token = (
+            issue_token(user, groups, SETTINGS.auth_secret) if groups else None
+        )
+        me = api_get("/whoami") or {}
+        st.sidebar.markdown(
+            "".join(f'<span class="pill">{html.escape(g)}</span>' for g in me.get("groups", []))
+            + f'<div class="chunk-meta">Can read {me.get("readable_documents", "?")} of '
+            f"{me.get('total_documents', '?')} documents</div>",
+            unsafe_allow_html=True,
+        )
+
     st.sidebar.divider()
     st.sidebar.subheader("Retrieval")
     options = {
@@ -214,17 +284,43 @@ def ask_tab(options: dict[str, Any]) -> None:
         "llm_provider": options["llm_provider"],
         "multi_query": options["multi_query"],
     }
-    with st.spinner("Retrieving and generating…"):
-        result, error = api_post("/ask", json=payload)
-    if error:
-        st.error(error)
+    placeholder = st.empty()
+    result: dict[str, Any] | None = None
+    streamed = ""
+    try:
+        for event, data in stream_events(payload):
+            if event == "retrieval":
+                placeholder.caption(f"Retrieved {len(data)} passages · generating…")
+            elif event == "token":
+                streamed += data
+                placeholder.markdown(
+                    f'<div class="answer-card">{html.escape(streamed)}▌</div>',
+                    unsafe_allow_html=True,
+                )
+            elif event == "answer":
+                result = data
+            elif event == "error":
+                placeholder.error(data["detail"])
+                return
+    except httpx.HTTPError as exc:
+        placeholder.error(f"Could not reach the API at {API_URL}: {exc}")
+        return
+    if result is None:
+        placeholder.error("The stream ended without an answer.")
         return
 
     card_class = "answer-card refused" if result["refused"] else "answer-card"
-    st.markdown(
+    placeholder.markdown(
         f'<div class="{card_class}">{render_answer(result["answer"])}</div>',
         unsafe_allow_html=True,
     )
+    badges = []
+    if result.get("cached"):
+        badges.append('<span class="pill ok">served from cache</span>')
+    for warning in result.get("warnings", []):
+        badges.append(f'<span class="pill down">{html.escape(warning)}</span>')
+    if badges:
+        st.markdown("".join(badges), unsafe_allow_html=True)
     if result["refused"]:
         st.caption(f"Refused: {result['refusal_reason']}")
 
@@ -463,7 +559,10 @@ def main() -> None:
     st.markdown(CSS, unsafe_allow_html=True)
     options = sidebar()
     st.title("RAGLens")
-    st.caption("Hybrid retrieval · inline citations · refusal gating · built-in evaluation")
+    st.caption(
+        "Hybrid retrieval · inline citations · refusal gating · access control · "
+        "built-in evaluation"
+    )
     ask, evaluation, analytics, documents = st.tabs(["Ask", "Evaluation", "Analytics", "Documents"])
     with ask:
         ask_tab(options)

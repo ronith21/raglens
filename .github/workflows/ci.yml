@@ -56,6 +56,14 @@ jobs:
             --dataset data/eval/banking_test.jsonl --out ci-eval/banking --chunk-sizes 512 \
             --configs bm25,hybrid
 
+      - name: Evaluation gate (fail on regression vs baseline)
+        run: |
+          python -m raglens.eval.regression --results ci-eval/banking/eval_results.json \
+            --baseline data/eval/baseline_banking.json
+
+      - name: Access-control leak tests
+        run: python -m raglens.eval.access_report --out ci-eval/access
+
       - name: Refusal gate trains reproducibly
         run: |
           python -m raglens.eval.train_gate --hash-embedder \

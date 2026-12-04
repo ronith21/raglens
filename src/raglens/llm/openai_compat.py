@@ -1,5 +1,7 @@
 """OpenAI-compatible chat-completions provider (OpenAI, vLLM, LM Studio, gateways)."""
 
+import json
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
@@ -33,6 +35,35 @@ class OpenAICompatLLM(BaseLLM):
             transport=transport,
             headers={"Authorization": f"Bearer {api_key}"},
         )
+
+    def stream(self, request: GenerationRequest) -> Iterator[str]:
+        """Stream the answer from server-sent ``data:`` events (``stream: true``)."""
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "temperature": self.temperature,
+            "stream": True,
+            "messages": [
+                {"role": "system", "content": request.system},
+                {"role": "user", "content": request.prompt},
+            ],
+        }
+        try:
+            with self._client.stream(
+                "POST", f"{self.base_url}/chat/completions", json=payload
+            ) as response:
+                response.raise_for_status()
+                for line in response.iter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[len("data:") :].strip()
+                    if data == "[DONE]":
+                        return
+                    choices = json.loads(data).get("choices") or [{}]
+                    piece = choices[0].get("delta", {}).get("content")
+                    if piece:
+                        yield piece
+        except (httpx.HTTPError, ValueError) as exc:
+            raise LLMError(f"OpenAI-compatible stream failed: {exc}") from exc
 
     def generate(self, request: GenerationRequest) -> str:
         """Send the prompt and return the first choice's message content."""

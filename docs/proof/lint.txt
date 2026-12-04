@@ -1,6 +1,2 @@
-ruff check .
 All checks passed!
-ruff format --check .
-107 files already formatted
-mypy src
-Success: no issues found in 47 source files
+118 files already formatted

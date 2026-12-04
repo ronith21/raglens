@@ -1,0 +1,15 @@
+{
+  "rules": [
+    {"pattern": "04_aml_transaction_monitoring.md", "groups": ["fincrime"]},
+    {"pattern": "09_card_fraud_detection.md", "groups": ["fincrime"]},
+    {"pattern": "07_credit_risk_and_ifrs9.md", "groups": ["credit-risk"]},
+    {"pattern": "08_credit_scoring_models.md", "groups": ["credit-risk"]}
+  ],
+  "default_groups": ["public"],
+  "demo_users": {
+    "anonymous": [],
+    "fiona (financial crime)": ["fincrime"],
+    "carl (credit risk)": ["credit-risk"],
+    "chief risk officer": ["fincrime", "credit-risk"]
+  }
+}

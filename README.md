@@ -5,8 +5,8 @@
 <p align="center">
   <a href="https://github.com/ronith21/raglens/actions/workflows/ci.yml"><img src="https://github.com/ronith21/raglens/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/python-3.11%20%7C%203.12-blue" alt="Python">
-  <img src="https://img.shields.io/badge/tests-188%20passing-brightgreen" alt="Tests">
-  <img src="https://img.shields.io/badge/coverage-98%25-brightgreen" alt="Coverage">
+  <img src="https://img.shields.io/badge/tests-234%20passing-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/coverage-99%25-brightgreen" alt="Coverage">
   <img src="https://img.shields.io/badge/mypy-strict-informational" alt="mypy strict">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
 </p>
@@ -110,7 +110,10 @@ screencast + ffmpeg). Run `make screenshots` to regenerate them.
 | 📊 **Honest evaluation** | Dev / held-out split; direct, paraphrased, multi-document and unanswerable questions; Hit@k, MRR, nDCG, citation precision, refusal accuracy, latency. |
 | 🤖 **Real-LLM ready** | Ollama or any OpenAI-compatible API; normalises citation styles real models write (`[1, 2]`, `[1-3]`, `[Source 2]`) and recognises reworded refusals. |
 | 🔒 **Privacy and operations** | PII masking (e-mail, IBAN, card, phone) before logging, SQLite analytics, Prometheus `/metrics`, request IDs, optional API key. |
-| 🛠️ **Engineering** | 188 tests at 98% coverage, strict mypy, CI on Python 3.11/3.12, Docker, Hugging Face Spaces deploy, Windows PowerShell task runner. |
+| 🔐 **Access control** | Files map to groups in a JSON policy; HS256 bearer tokens carry the user's groups; restricted chunks are dropped *inside the retriever*, so the reranker, gate, LLM and cache never see them. Audit log of who asked what and which documents were used. Leak test: 0 leaks in 1,104 checks ([report](docs/proof/access/access_report.md)). |
+| ⚡ **Production serving** | `POST /ask/stream` (server-sent events, native Ollama/OpenAI streaming), answer cache keyed by question + settings + groups + index version, per-client token-bucket rate limit (429 + `Retry-After`), automatic LLM fallback (`LLM_FALLBACK=fake`). |
+| 🚦 **CI evaluation gate** | Every push re-runs the banking benchmark and fails if Hit@5, MRR, nDCG, citation precision or refusal metrics drop more than 0.02 below [the pinned baseline](data/eval/baseline_banking.json) ([example failure](docs/proof/eval_gate/gate_fail_demo.txt)). |
+| 🛠️ **Engineering** | 234 tests at 99% coverage, strict mypy, CI on Python 3.11/3.12, Docker, Hugging Face Spaces deploy, Windows PowerShell task runner. |
 
 New to RAG? [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) explains every part in plain words.
 
@@ -267,12 +270,18 @@ Interactive docs at `http://localhost:8000/docs` (bundled assets, works offline)
 | GET | `/documents` | Indexed documents with chunk counts |
 | POST | `/ingest` | Upload `.md` / `.txt` / `.pdf` files (multipart, field `files`) * |
 | POST | `/ask` | Answer with citations and evidence, or refuse |
+| POST | `/ask/stream` | Same answer as server-sent events: `retrieval`, `token`…, `answer` |
+| GET | `/whoami` | Caller's user, groups and how many documents they can read |
+| POST | `/admin/reload-policy` | Re-read the access policy; no re-embedding needed * |
+| GET | `/audit` | Who asked what, with which groups and documents (`?user=`, `?document=`) * |
 | POST | `/eval` | Evaluate a configuration on the eval set * |
 | GET | `/eval/latest` | Latest ablation results |
 | GET | `/metrics` | Prometheus metrics |
 | GET | `/analytics` | SQL aggregates over the PII-masked query log * |
 
 \* Requires the `X-API-Key` header when `API_KEY` is set.
+
+With `ACCESS_POLICY_PATH` and `AUTH_SECRET` set, send `Authorization: Bearer $(raglens token --user fiona --groups fincrime)`; without a token you are `anonymous` and see public documents only. `RATE_LIMIT_PER_MINUTE` limits `/ask` and `/ask/stream` per user, API key or IP.
 
 `POST /ask` body: `question` (1–2000 chars), `retriever` (`bm25` \| `dense` \| `hybrid`),
 `rerank`, `multi_query`, `top_k` (1–20), `llm_provider` (`fake` \| `ollama` \| `openai`). The
@@ -288,7 +297,7 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8000/ask -ContentType "appl
   -Body '{"question": "What are the three elements of strong customer authentication?"}'
 ```
 
-Errors: `401` missing API key, `409` empty index, `415` unsupported upload, `422` invalid body,
+Errors: `401` missing API key or bad token, `429` rate limited, `409` empty index, `415` unsupported upload, `422` invalid body,
 `502` LLM provider failure. Every response carries an `X-Request-ID` header.
 
 ## CLI
@@ -307,7 +316,7 @@ A real transcript is in [docs/proof/cli_demo.txt](docs/proof/cli_demo.txt).
 
 ## ✅ Testing
 
-188 tests, no network and no real LLM: metrics against hand-computed values, the API through
+234 tests, no network and no real LLM: metrics against hand-computed values, the API through
 `TestClient` (including every 4xx path and the API key), the CLI through `CliRunner`, LLM providers
 through mocked HTTP transports, PII redaction against false positives, and the gate's training and
 threshold selection.
@@ -321,7 +330,7 @@ make screenshots   # starts the API + UI, writes docs/screenshots/ and the demo 
 ```
 
 Proof of the last full run: [`docs/proof/`](docs/proof/), including
-[`pytest.txt`](docs/proof/pytest.txt) (188 passed), [`coverage.txt`](docs/proof/coverage.txt)
+[`pytest.txt`](docs/proof/pytest.txt) (234 passed), [`coverage.txt`](docs/proof/coverage.txt)
 (98.48%), [`gate_report.md`](docs/proof/gate_report.md),
 [`banking/eval_report.md`](docs/proof/banking/eval_report.md),
 [`cli_demo.txt`](docs/proof/cli_demo.txt) and

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from raglens.api.main import create_app
 from raglens.engine import RAGEngine
 from raglens.llm.base import LLMError
+from raglens.llm.fake import FakeLLM as FakeLLMBase
 from tests.conftest import make_settings
 
 
@@ -185,7 +186,10 @@ def test_metrics_and_analytics_after_asks(client: TestClient) -> None:
     assert 'raglens_answers_total{outcome="answered",retriever="hybrid"} 2.0' in text
     assert 'raglens_answers_total{outcome="refused",retriever="hybrid"} 1.0' in text
     assert 'raglens_http_requests_total{method="POST",route="/ask",status="200"} 3.0' in text
-    assert 'raglens_pipeline_stage_seconds_count{stage="retrieve"} 3.0' in text
+    # The repeated question is served from the answer cache, so only two pipeline runs.
+    assert 'raglens_pipeline_stage_seconds_count{stage="retrieve"} 2.0' in text
+    assert 'raglens_answer_cache_lookups_total{result="hit"} 1.0' in text
+    assert 'raglens_answer_cache_lookups_total{result="miss"} 2.0' in text
 
     summary = client.get("/analytics").json()
     assert summary["total_queries"] == 3
@@ -248,3 +252,166 @@ def test_query_log_stores_redacted_question(client: TestClient, engine: RAGEngin
     client.post("/ask", json={"question": "Why was my card 4111 1111 1111 1111 declined?"})
     recent = client.get("/analytics").json()["recent"][0]
     assert recent["question"] == "Why was my card [CARD] declined?"
+
+
+# ------------------------------------------------------------------ access control & production
+BANKING = Path(__file__).resolve().parents[1] / "data" / "corpora" / "banking"
+POLICY = BANKING.parents[1] / "access" / "banking_policy.json"
+FRAUD_QUESTION = "Which velocity rules and device signals help detect card fraud?"
+
+
+@pytest.fixture
+def secured(tmp_path: Path) -> Iterator[TestClient]:
+    """Banking corpus with the access policy, token auth, an API key and a rate limit."""
+    from raglens.embed.hash import HashEmbedder
+    from raglens.llm.fake import FakeLLM
+
+    settings = make_settings(
+        tmp_path,
+        corpus_dir=BANKING,
+        access_policy_path=str(POLICY),
+        auth_secret="test-secret",
+        api_key="admin-key",
+        rate_limit_per_minute=60,
+        rate_limit_burst=3,
+    )
+    built = RAGEngine(settings, embedder=HashEmbedder(dimension=384), llm=FakeLLM())
+    built.load_or_build()
+    with TestClient(create_app(engine=built)) as test_client:
+        yield test_client
+
+
+def _bearer(user: str, groups: list[str]) -> dict[str, str]:
+    from raglens.access import issue_token
+
+    return {"Authorization": f"Bearer {issue_token(user, groups, 'test-secret')}"}
+
+
+def test_access_control_over_http(secured: TestClient) -> None:
+    """Anonymous callers never get restricted passages; a fincrime token does."""
+    assert secured.get("/health").json()["access_control"] is True
+    anon = secured.post("/ask", json={"question": FRAUD_QUESTION}).json()
+    assert all(
+        "09_card_fraud" not in c["chunk"]["metadata"]["source_path"] for c in anon["contexts"]
+    )
+
+    fiona = _bearer("fiona", ["fincrime"])
+    body = secured.post("/ask", json={"question": FRAUD_QUESTION}, headers=fiona).json()
+    assert body["contexts"][0]["chunk"]["metadata"]["source_path"].endswith(
+        "09_card_fraud_detection.md"
+    )
+    assert len(secured.get("/documents").json()) == 10
+    assert len(secured.get("/documents", headers=fiona).json()) == 12
+
+    me = secured.get("/whoami", headers=fiona).json()
+    assert me == {
+        "user": "fiona",
+        "groups": ["fincrime", "public"],
+        "readable_documents": 12,
+        "total_documents": 14,
+    }
+    assert secured.get("/whoami").json()["user"] == "anonymous"
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["Bearer not.a.token", "Basic abc", "Bearer", "Bearer " + "x.y.z"],
+)
+def test_bad_tokens_are_rejected(secured: TestClient, header: str) -> None:
+    response = secured.get("/whoami", headers={"Authorization": header})
+    assert response.status_code == 401
+
+
+def test_audit_log_records_user_groups_and_documents(secured: TestClient) -> None:
+    fiona = _bearer("fiona", ["fincrime"])
+    secured.post("/ask", json={"question": FRAUD_QUESTION}, headers=fiona)
+    secured.post("/ask", json={"question": "How is the leverage ratio defined?"})
+    assert secured.get("/audit").status_code == 401  # admin endpoint needs the API key
+    admin = {"X-API-Key": "admin-key"}
+    records = secured.get("/audit", headers=admin).json()
+    assert [r["user"] for r in records] == ["fiona", "anonymous"]
+    assert records[0]["groups"] == ["fincrime", "public"]
+    fraud_doc = next(d for d in records[0]["documents"])
+    by_doc = secured.get("/audit", params={"document": fraud_doc}, headers=admin).json()
+    assert [r["user"] for r in by_doc] == ["fiona"]
+    assert (
+        secured.get("/audit", params={"user": "anonymous"}, headers=admin)
+        .json()[0]["question"]
+        .startswith("How is the leverage")
+    )
+
+
+def test_rate_limit_returns_429_with_retry_after(secured: TestClient) -> None:
+    codes = [
+        secured.post("/ask", json={"question": "How is the leverage ratio defined?"}).status_code
+        for _ in range(4)
+    ]
+    assert codes == [200, 200, 200, 429]
+    limited = secured.post("/ask", json={"question": "How is the leverage ratio defined?"})
+    assert int(limited.headers["retry-after"]) >= 1
+    # A signed-in user has their own bucket.
+    other = secured.post(
+        "/ask", json={"question": "How is the leverage ratio defined?"}, headers=_bearer("u", [])
+    )
+    assert other.status_code == 200
+    assert "raglens_rate_limited_requests_total 2.0" in secured.get("/metrics").text
+
+
+def test_reload_policy_endpoint(secured: TestClient) -> None:
+    assert secured.post("/admin/reload-policy").status_code == 401
+    response = secured.post("/admin/reload-policy", headers={"X-API-Key": "admin-key"})
+    assert response.json() == {"enabled": True, "rules": 4}
+
+
+def test_reload_policy_reports_bad_file(tmp_path: Path, engine: RAGEngine) -> None:
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json")
+    engine.settings.access_policy_path = str(bad)
+    with TestClient(create_app(engine=engine)) as test_client:
+        assert test_client.post("/admin/reload-policy").status_code == 422
+
+
+def _events(text: str) -> list[tuple[str, object]]:
+    import json
+
+    events = []
+    for block in text.strip().split("\n\n"):
+        lines = dict(line.split(": ", 1) for line in block.splitlines())
+        events.append((lines["event"], json.loads(lines["data"])))
+    return events
+
+
+def test_ask_stream_sse(client: TestClient) -> None:
+    question = {"question": "How do isolation forests detect anomalies?"}
+    with client.stream("POST", "/ask/stream", json=question) as response:
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        text = response.read().decode()
+    events = _events(text)
+    kinds = [kind for kind, _ in events]
+    assert kinds[0] == "retrieval" and kinds[-1] == "answer"
+    assert "token" in kinds
+    final = events[-1][1]
+    assert isinstance(final, dict)
+    assert final["citations"]
+    assert "".join(str(d) for k, d in events if k == "token") == final["answer"]
+
+    cached = client.post("/ask", json=question).json()
+    assert cached["cached"] is True
+    assert client.get("/analytics").json()["total_queries"] == 2
+    assert client.post("/ask/stream", json={"question": "  "}).status_code == 422
+
+
+def test_ask_stream_reports_llm_errors_as_event(engine: RAGEngine) -> None:
+    class Broken(FakeLLMBase):
+        def stream(self, request):  # type: ignore[no-untyped-def]
+            raise LLMError("model offline")
+            yield ""
+
+    engine._llm = Broken()
+    with TestClient(create_app(engine=engine)) as test_client:
+        text = test_client.post(
+            "/ask/stream", json={"question": "How do isolation forests detect anomalies?"}
+        ).text
+    assert "event: error" in text
+    assert "model offline" in text

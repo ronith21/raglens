@@ -1,0 +1,5 @@
+PASS: 0 leaks in 1104 checks -> docs/proof/access/access_report.md
+  anonymous                  docs=10  leaks=0   hit@5=0.941 restricted_refused=83%
+  fiona (financial crime)    docs=12  leaks=0   hit@5=0.950 restricted_refused=86%
+  carl (credit risk)         docs=12  leaks=0   hit@5=0.952 restricted_refused=80%
+  chief risk officer         docs=14  leaks=0   hit@5=0.958 restricted_refused=0%

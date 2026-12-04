@@ -8,7 +8,7 @@ import shutil
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,11 +27,13 @@ from fastapi import (
     status,
 )
 from fastapi.openapi.docs import get_swagger_ui_html
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from raglens import __version__
+from raglens.access import ANONYMOUS, AuthError, Principal, verify_token
+from raglens.cache import CacheStats
 from raglens.config import Settings
 from raglens.engine import DocumentInfo, IngestReport, RAGEngine
 from raglens.eval.dataset import load_dataset
@@ -46,7 +48,8 @@ from raglens.observability import (
     QueryRecord,
     configure_logging,
 )
-from raglens.pipeline.rag import RAGAnswer
+from raglens.pipeline.rag import RAGAnswer, StreamEvent
+from raglens.ratelimit import RateLimiter
 
 logger = logging.getLogger(__name__)
 access_logger = logging.getLogger("raglens.access")
@@ -68,6 +71,17 @@ class HealthResponse(BaseModel):
     reranker_enabled: bool
     corpus: str = ""
     refusal_gate: str = ""
+    access_control: bool = False
+    answer_cache: CacheStats | None = None
+
+
+class WhoAmI(BaseModel):
+    """The caller as the API sees it, and what they can read."""
+
+    user: str
+    groups: list[str]
+    readable_documents: int
+    total_documents: int
 
 
 class AskRequest(BaseModel):
@@ -101,6 +115,12 @@ def get_engine(request: Request) -> RAGEngine:
 EngineDep = Annotated[RAGEngine, Depends(get_engine)]
 
 
+def sse(event: StreamEvent) -> str:
+    """Format one event in the server-sent events wire format."""
+    data = event.data.model_dump(mode="json") if isinstance(event.data, BaseModel) else event.data
+    return f"event: {event.event}\ndata: {json.dumps(data)}\n\n"
+
+
 def create_app(settings: Settings | None = None, engine: RAGEngine | None = None) -> FastAPI:
     """Build the FastAPI app. Tests pass a pre-built engine; production builds one on startup."""
     app_settings = settings or (engine.settings if engine else Settings())
@@ -123,6 +143,44 @@ def create_app(settings: Settings | None = None, engine: RAGEngine | None = None
             )
 
     protected = [Depends(require_api_key)]
+    limiter = RateLimiter(app_settings.rate_limit_per_minute, app_settings.rate_limit_burst)
+
+    def get_principal(authorization: Annotated[str | None, Header()] = None) -> Principal:
+        """Anonymous without a header; otherwise the verified ``Authorization: Bearer`` token."""
+        if not authorization:
+            return ANONYMOUS
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not token:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Use 'Authorization: Bearer <token>'")
+        try:
+            return verify_token(token.strip(), app_settings.auth_secret)
+        except AuthError as exc:
+            raise HTTPException(
+                status.HTTP_401_UNAUTHORIZED, str(exc), headers={"WWW-Authenticate": "Bearer"}
+            ) from exc
+
+    PrincipalDep = Annotated[Principal, Depends(get_principal)]  # noqa: N806
+
+    def rate_limit(request: Request, principal: PrincipalDep) -> None:
+        """Spend one token from the caller's bucket (user, else API key, else client IP)."""
+        if not limiter.enabled:
+            return
+        if principal.user != ANONYMOUS.user:
+            key = f"user:{principal.user}"
+        elif request.headers.get("x-api-key"):
+            key = "key:" + request.headers["x-api-key"][-8:]
+        else:
+            key = "ip:" + (request.client.host if request.client else "unknown")
+        allowed, retry_after = limiter.check(key)
+        if not allowed:
+            metrics.rate_limited.inc()
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                f"Rate limit of {limiter.per_minute} requests/minute exceeded",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+    limited = [Depends(rate_limit)]
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -210,12 +268,33 @@ def create_app(settings: Settings | None = None, engine: RAGEngine | None = None
             reranker_enabled=engine.settings.enable_reranker,
             corpus=Path(engine.settings.corpus_dir).name,
             refusal_gate=type(engine.gate).__name__,
+            access_control=engine.policy.enabled,
+            answer_cache=engine.answer_cache.stats(),
+        )
+
+    @app.get("/whoami", response_model=WhoAmI, tags=["access"])
+    def whoami(engine: EngineDep, principal: PrincipalDep) -> WhoAmI:
+        """Show the caller's identity and how much of the corpus they can read."""
+        return WhoAmI(
+            user=principal.user,
+            groups=sorted(principal.groups),
+            readable_documents=len(engine.documents(principal)),
+            total_documents=len({c.doc_id for c in engine.chunks}),
         )
 
     @app.get("/documents", response_model=list[DocumentInfo], tags=["index"])
-    def documents(engine: EngineDep) -> list[DocumentInfo]:
-        """List indexed documents."""
-        return engine.documents()
+    def documents(engine: EngineDep, principal: PrincipalDep) -> list[DocumentInfo]:
+        """List the indexed documents the caller may read."""
+        return engine.documents(principal)
+
+    @app.post("/admin/reload-policy", tags=["access"], dependencies=protected)
+    def reload_policy(engine: EngineDep) -> dict[str, Any]:
+        """Re-read the access policy and re-tag chunks (permission changes need no re-index)."""
+        try:
+            policy = engine.reload_policy()
+        except (OSError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"enabled": policy.enabled, "rules": len(policy.rules)}
 
     @app.post("/ingest", response_model=IngestReport, tags=["index"], dependencies=protected)
     async def ingest(
@@ -255,34 +334,89 @@ def create_app(settings: Settings | None = None, engine: RAGEngine | None = None
             metrics.index_chunks.set(report.total_chunks)
             return report
 
-    @app.post("/ask", response_model=RAGAnswer, tags=["qa"])
-    def ask(body: AskRequest, request: Request, engine: EngineDep) -> RAGAnswer:
-        """Answer a question with inline citations, or refuse when evidence is weak."""
+    def check_question(body: AskRequest, engine: RAGEngine) -> None:
         if not body.question.strip():
             raise HTTPException(422, "question must not be blank")
         if not engine.chunks:
             raise HTTPException(status.HTTP_409_CONFLICT, "The index is empty; ingest first")
+
+    def ask_kwargs(body: AskRequest, principal: Principal) -> dict[str, Any]:
+        return {
+            "retriever": body.retriever,
+            "rerank": body.rerank,
+            "top_k": body.top_k,
+            "llm_provider": body.llm_provider,
+            "multi_query": body.multi_query,
+            "principal": principal,
+        }
+
+    @app.post("/ask", response_model=RAGAnswer, tags=["qa"], dependencies=limited)
+    def ask(
+        body: AskRequest, request: Request, engine: EngineDep, principal: PrincipalDep
+    ) -> RAGAnswer:
+        """Answer a question with inline citations, or refuse when evidence is weak.
+
+        Only passages the caller may read (see ``Authorization: Bearer``) are retrieved.
+        """
+        check_question(body, engine)
         start = time.perf_counter()
         try:
-            answer = engine.ask(
-                body.question,
-                retriever=body.retriever,
-                rerank=body.rerank,
-                top_k=body.top_k,
-                llm_provider=body.llm_provider,
-                multi_query=body.multi_query,
-            )
+            answer = engine.ask(body.question, **ask_kwargs(body, principal))
         except LLMError as exc:
             metrics.answers.labels(body.retriever, "error").inc()
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
-        record_answer(answer, request.state.request_id, time.perf_counter() - start)
+        record_answer(answer, request.state.request_id, time.perf_counter() - start, principal)
         return answer
 
-    def record_answer(answer: RAGAnswer, request_id: str, elapsed_s: float) -> None:
-        """Update answer metrics and append the question to the query log."""
+    @app.post(
+        "/ask/stream",
+        tags=["qa"],
+        dependencies=limited,
+        response_class=StreamingResponse,
+        responses={200: {"content": {"text/event-stream": {}}}},
+    )
+    def ask_stream(
+        body: AskRequest, request: Request, engine: EngineDep, principal: PrincipalDep
+    ) -> StreamingResponse:
+        """Stream the answer as server-sent events: ``retrieval``, ``token``..., ``answer``.
+
+        Errors after the stream has started arrive as an ``error`` event, since the HTTP status
+        has already been sent.
+        """
+        check_question(body, engine)
+        request_id = request.state.request_id
+        start = time.perf_counter()
+        events = engine.ask_stream(body.question, **ask_kwargs(body, principal))
+
+        def body_iter() -> Iterator[str]:
+            try:
+                for event in events:
+                    if event.event == "answer":
+                        record_answer(
+                            event.data, request_id, time.perf_counter() - start, principal
+                        )
+                    yield sse(event)
+            except LLMError as exc:
+                metrics.answers.labels(body.retriever, "error").inc()
+                yield f"event: error\ndata: {json.dumps({'detail': str(exc)})}\n\n"
+
+        return StreamingResponse(
+            body_iter(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    def record_answer(
+        answer: RAGAnswer, request_id: str, elapsed_s: float, principal: Principal
+    ) -> None:
+        """Update answer metrics and append the question to the query/audit log."""
         metrics.answers.labels(answer.retriever, "refused" if answer.refused else "answered").inc()
-        for stage, ms in answer.timings_ms.items():
-            metrics.stage_latency.labels(stage).observe(ms / 1000.0)
+        metrics.cache_lookups.labels("hit" if answer.cached else "miss").inc()
+        if any(w.startswith("primary LLM unavailable") for w in answer.warnings):
+            metrics.llm_fallbacks.inc()
+        if not answer.cached:
+            for stage, ms in answer.timings_ms.items():
+                metrics.stage_latency.labels(stage).observe(ms / 1000.0)
         top = answer.contexts[0].chunk.metadata.get("title", "") if answer.contexts else ""
         query_log.append(
             QueryRecord(
@@ -298,6 +432,10 @@ def create_app(settings: Settings | None = None, engine: RAGEngine | None = None
                 query_coverage=answer.query_coverage,
                 latency_ms=round(elapsed_s * 1000.0, 3),
                 timings_ms=answer.timings_ms,
+                user=principal.user,
+                groups=sorted(principal.groups),
+                documents=list(dict.fromkeys(r.chunk.doc_id for r in answer.contexts)),
+                cached=answer.cached,
             )
         )
 
@@ -345,6 +483,17 @@ def create_app(settings: Settings | None = None, engine: RAGEngine | None = None
     ) -> AnalyticsSummary:
         """SQL aggregates over the most recent ``limit`` logged questions."""
         return query_log.summarize(window=limit)
+
+    @app.get("/audit", response_model=list[QueryRecord], tags=["access"], dependencies=protected)
+    def audit(
+        user: Annotated[str | None, Query(description="Only this user's questions")] = None,
+        document: Annotated[
+            str | None, Query(description="Only questions that used this doc_id")
+        ] = None,
+        limit: Annotated[int, Query(ge=1, le=10_000)] = 100,
+    ) -> list[QueryRecord]:
+        """Who asked what, with which groups, and which documents their answer drew on."""
+        return query_log.read(limit=limit, user=user, document=document)
 
     return app
 
